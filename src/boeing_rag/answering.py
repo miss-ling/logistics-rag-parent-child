@@ -7,6 +7,11 @@ from collections.abc import Iterator
 from openai import OpenAI
 
 from boeing_rag.config import Settings
+from boeing_rag.grounding import (
+    find_best_faq_section,
+    find_faq_answer,
+    is_answer_grounded,
+)
 from boeing_rag.retrieval import RetrievalResult, citation_from_result
 from boeing_rag.schemas import SourceCitation
 from boeing_rag.schemas import QueryResponse
@@ -114,6 +119,8 @@ Rules:
 11. Do not infer a prohibition unless the evidence explicitly says it is prohibited.
 12. If the evidence says something requires confirmation, answer that it requires confirmation.
 13. For questions about whether a special-case rule applies, use the special-case clause instead of the general rule.
+14. If the evidence contains FAQ headings, use only the section whose heading best matches the user's issue. Do not merge unrelated sections.
+15. Never invent causes, remedies, contact channels, or transfer outcomes that are absent from the evidence.
 
 Decision examples:
 Evidence: Orders can be changed before shipment. After shipment, the carrier must confirm whether forwarding is supported, and forwarding may add cost and delay.
@@ -130,6 +137,12 @@ _LOCATOR_RE = re.compile(
 )
 
 RETRY_CHUNKS = 4
+
+NO_SUPPORTED_RULE_ANSWER = (
+    "目前没有找到可以直接回答这个问题的物流规则。"
+    "请补充具体场景，例如发货时间、签收异常、破损、丢件、"
+    "退货、换货或运费险。"
+)
 
 
 class AnswerGenerator:
@@ -156,15 +169,42 @@ class AnswerGenerator:
             return QueryResponse(
                 question=question,
                 answer=(
-                    "未能在知识库中找到足够依据，建议转人工客服进一步核实。"
+                    "未能在知识库中找到足够依据，请补充具体问题，"
+                    "或通过平台正式公布的人工客服入口联系。"
                 ),
+                sources=[],
+            )
+
+        direct_answer = self._direct_faq_answer(question, results, sources)
+        if direct_answer:
+            return QueryResponse(
+                question=question,
+                answer=direct_answer,
+                sources=sources,
+            )
+
+        if self.settings.strict_grounded_faq:
+            return QueryResponse(
+                question=question,
+                answer=NO_SUPPORTED_RULE_ANSWER,
                 sources=[],
             )
 
         if self.client:
             answer = self._llm_answer(question, results)
-            answer = self._ensure_citations(answer, len(sources))
-            answer = self._ensure_references(answer, sources)
+            if answer and is_answer_grounded(
+                answer,
+                self._evidence_texts(results),
+            ):
+                answer = self._ensure_citations(answer, len(sources))
+                answer = self._ensure_references(answer, sources)
+            else:
+                if answer:
+                    log.warning(
+                        "Rejected ungrounded generated answer; "
+                        "using extractive evidence"
+                    )
+                answer = ""
         else:
             answer = ""
 
@@ -177,7 +217,21 @@ class AnswerGenerator:
     def stream_answer(self, question: str, results: list[RetrievalResult]) -> Iterator[str]:
         sources = [citation_from_result(result) for result in results]
         if not results:
-            yield "I could not find supporting evidence in the indexed Boeing documents."
+            yield (
+                "暂未找到足够依据，请补充具体问题，"
+                "或通过平台正式公布的人工客服入口联系。"
+            )
+            return
+
+        direct_answer = self._direct_faq_answer(question, results, sources)
+        if direct_answer:
+            for start in range(0, len(direct_answer), 24):
+                yield direct_answer[start : start + 24]
+            return
+
+        if self.settings.strict_grounded_faq:
+            for start in range(0, len(NO_SUPPORTED_RULE_ANSWER), 24):
+                yield NO_SUPPORTED_RULE_ANSWER[start : start + 24]
             return
 
         if not self.client:
@@ -203,7 +257,6 @@ class AnswerGenerator:
                 if not delta:
                     continue
                 answer += delta
-                yield delta
         except Exception as exc:
             log.warning(
                 "Streaming LLM call failed (%s); using extractive answer",
@@ -211,16 +264,24 @@ class AnswerGenerator:
             )
             answer = ""
 
-        if not self._is_usable_answer(answer):
+        if not self._is_usable_answer(answer) or not is_answer_grounded(
+            answer,
+            self._evidence_texts(results),
+        ):
+            if answer:
+                log.warning(
+                    "Rejected ungrounded streaming answer; "
+                    "using extractive evidence"
+                )
             fallback = self._ensure_references(self._extractive_answer(question, results), sources)
-            yield fallback
+            for start in range(0, len(fallback), 24):
+                yield fallback[start : start + 24]
             return
 
         repaired = self._ensure_citations(answer, len(sources))
         final = self._ensure_references(repaired, sources)
-        suffix = final[len(answer) :]
-        if suffix:
-            yield suffix
+        for start in range(0, len(final), 24):
+            yield final[start : start + 24]
 
     def _ensure_citations(self, answer: str, source_count: int) -> str:
         if not answer or not source_count:
@@ -330,10 +391,18 @@ class AnswerGenerator:
             section = " > ".join(chunk.section_path or [])
             context = chunk.metadata_json.get("contextual_context") or ""
             text = _result_context_text(result)
+            match = find_best_faq_section(
+                question,
+                text,
+                index,
+            )
             header = (
                 f"[{index}] {source_label}\n"
                 f"content_type={chunk.content_type}; section={section}"
             )
+            if match is not None and match.score >= 1.5:
+                text = match.body
+                header += f"; matched_section={match.title}"
             if is_locator:
                 header += f"; page={chunk.page_start}"
             if context:
@@ -349,8 +418,15 @@ class AnswerGenerator:
         return preamble + "Evidence:\n" + "\n\n---\n\n".join(blocks)
 
     def _extractive_answer(self, question: str, results: list[RetrievalResult]) -> str:
+        match = find_faq_answer(
+            question,
+            self._evidence_texts(results),
+        )
+        if match is not None:
+            return f"{match.body} [{match.evidence_index}]"
+
         top = results[: self.settings.answer_context_chunks]
-        bullets: list[str] = []
+        passages: list[str] = []
         for index, result in enumerate(top, start=1):
             text = " ".join(_result_context_text(result).split())
             snippet = text[:400]
@@ -358,14 +434,36 @@ class AnswerGenerator:
                 last_period = snippet.rfind(".")
                 if last_period > 200:
                     snippet = snippet[: last_period + 1]
-            source = result.chunk.citation_label
-            bullets.append(f"- {snippet} [{index}] ({source})")
+            passages.append(f"{snippet} [{index}]")
 
-        header = (
-            "The synthesis model did not return a usable response. "
-            "Here is a deterministic cited summary of the retrieved evidence only:\n"
+        return "根据平台规则：" + " ".join(passages)
+
+    def _direct_faq_answer(
+        self,
+        question: str,
+        results: list[RetrievalResult],
+        sources: list[SourceCitation],
+    ) -> str | None:
+        match = find_faq_answer(
+            question,
+            self._evidence_texts(results),
         )
-        return header + "\n".join(bullets)
+        if match is None:
+            return None
+        answer = self._ensure_citations(
+            f"{match.body} [{match.evidence_index}]",
+            len(sources),
+        )
+        return self._ensure_references(answer, sources)
+
+    @staticmethod
+    def _evidence_texts(
+        results: list[RetrievalResult],
+    ) -> list[str]:
+        return [
+            _result_context_text(result)
+            for result in results
+        ]
 
 
 def _page_label(source: SourceCitation) -> str | None:

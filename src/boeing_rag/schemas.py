@@ -1,3 +1,6 @@
+from datetime import datetime
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -110,3 +113,39 @@ class UploadJobStatus(BaseModel):
     files: list[UploadJobFile]
     started_at: float
     finished_at: float | None = None
+
+
+class HandoffTranscriptItem(BaseModel):
+    role: Literal["customer", "agent"]
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class HandoffCreateRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+    transcript: list[HandoffTranscriptItem] = Field(default_factory=list)
+
+
+class HandoffMessageCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+
+
+class AgentClaimRequest(BaseModel):
+    agent_name: str = Field(min_length=1, max_length=120)
+
+
+class HandoffMessageRecord(BaseModel):
+    id: int
+    sender: Literal["customer", "agent", "system"]
+    body: str
+    created_at: datetime
+
+
+class HandoffSessionRecord(BaseModel):
+    id: str
+    status: Literal["queued", "active", "closed"]
+    reason: str
+    assigned_agent: str | None = None
+    auto_connect_after_seconds: int = 10
+    created_at: datetime
+    updated_at: datetime
+    messages: list[HandoffMessageRecord] = Field(default_factory=list)

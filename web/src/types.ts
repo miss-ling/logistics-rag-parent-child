@@ -85,3 +85,26 @@ export type UploadJobStatus = {
   started_at: number;
   finished_at: number | null;
 };
+
+export type HandoffTranscriptItem = {
+  role: "customer" | "agent";
+  text: string;
+};
+
+export type HandoffMessage = {
+  id: number;
+  sender: "customer" | "agent" | "system";
+  body: string;
+  created_at: string;
+};
+
+export type HandoffSession = {
+  id: string;
+  status: "queued" | "active" | "closed";
+  reason: string;
+  assigned_agent: string | null;
+  auto_connect_after_seconds: number;
+  created_at: string;
+  updated_at: string;
+  messages: HandoffMessage[];
+};

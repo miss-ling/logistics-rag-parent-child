@@ -91,6 +91,10 @@ class Settings(BaseSettings):
     rerank_top_k: int = 12
     answer_context_chunks: int = 8
     answer_max_tokens: int = 1400
+    strict_grounded_faq: bool = True
+    human_handoff_auto_connect_enabled: bool = True
+    human_handoff_auto_connect_seconds: int = 10
+    human_handoff_auto_agent_name: str = "值班客服"
 
     chunk_strategy: str = "parent_child"
     chunk_target_chars: int = 1400

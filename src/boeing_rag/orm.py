@@ -53,3 +53,62 @@ class ChunkRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     document: Mapped[DocumentRecord] = relationship(back_populates="chunks")
+
+
+class SupportHandoff(Base):
+    __tablename__ = "support_handoffs"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    status: Mapped[str] = mapped_column(
+        String(20),
+        default="queued",
+        index=True,
+    )
+    reason: Mapped[str] = mapped_column(Text, default="")
+    transcript_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON,
+        default=list,
+    )
+    assigned_agent: Mapped[str | None] = mapped_column(
+        String(120),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+    )
+
+    messages: Mapped[list["SupportHandoffMessage"]] = relationship(
+        back_populates="handoff",
+        cascade="all, delete-orphan",
+        order_by="SupportHandoffMessage.id",
+    )
+
+
+class SupportHandoffMessage(Base):
+    __tablename__ = "support_handoff_messages"
+
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        autoincrement=True,
+    )
+    handoff_id: Mapped[str] = mapped_column(
+        ForeignKey("support_handoffs.id"),
+        index=True,
+    )
+    sender: Mapped[str] = mapped_column(String(20))
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+    )
+
+    handoff: Mapped[SupportHandoff] = relationship(
+        back_populates="messages",
+    )

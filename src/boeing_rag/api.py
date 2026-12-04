@@ -2,6 +2,7 @@ from pathlib import Path
 import json
 import re
 import time
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -12,16 +13,31 @@ from sqlalchemy.orm import Session
 
 from boeing_rag.config import get_settings
 from boeing_rag.db import SessionLocal, init_db
-from boeing_rag.orm import ChunkRecord, DocumentRecord
+from boeing_rag.grounding import find_faq_answer
+from boeing_rag.orm import (
+    ChunkRecord,
+    DocumentRecord,
+    SupportHandoff,
+    SupportHandoffMessage,
+)
 from boeing_rag.retrieval import citation_from_result
 from boeing_rag.schemas import (
+    AgentClaimRequest,
     DocumentSummary,
+    HandoffCreateRequest,
+    HandoffMessageCreate,
+    HandoffMessageRecord,
+    HandoffSessionRecord,
     QueryRequest,
     QueryResponse,
     TableAudit,
     UploadJobStatus,
 )
 from boeing_rag.services import answer_generator, response_cache, retriever
+from boeing_rag.support import (
+    HUMAN_HANDOFF_ANSWER,
+    is_human_handoff_request,
+)
 from boeing_rag.upload_jobs import UploadedPdf, create_upload_job, get_upload_job
 
 app = FastAPI(title="Boeing RAG", version="0.1.0")
@@ -33,7 +49,14 @@ app.add_middleware(
         "http://localhost:3000",
         "http://127.0.0.1:3000",
     ],
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_origin_regex=(
+        r"https?://("
+        r"localhost|127\.0\.0\.1|0\.0\.0\.0"
+        r"|10(?:\.\d{1,3}){3}"
+        r"|192\.168(?:\.\d{1,3}){2}"
+        r"|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}"
+        r")(:\d+)?"
+    ),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -183,6 +206,13 @@ def tables(session: Session = Depends(get_session)) -> list[TableAudit]:
 @app.post("/v1/query", response_model=QueryResponse)
 @app.post("/query", response_model=QueryResponse)
 def query(request: QueryRequest, session: Session = Depends(get_session)) -> QueryResponse:
+    if is_human_handoff_request(request.question):
+        return QueryResponse(
+            question=request.question,
+            answer=HUMAN_HANDOFF_ANSWER,
+            sources=[],
+        )
+
     cache = response_cache()
     cache_key = cache.make_key(
         request.question,
@@ -204,6 +234,15 @@ def query_stream(request: QueryRequest) -> StreamingResponse:
     def event_stream():
         session = SessionLocal()
         try:
+            if is_human_handoff_request(request.question):
+                yield _sse(
+                    "sources",
+                    {"question": request.question, "sources": []},
+                )
+                yield _sse("delta", {"text": HUMAN_HANDOFF_ANSWER})
+                yield _sse("done", {})
+                return
+
             results = retriever().retrieve(session, request.question, request.filters, request.top_k)
             sources = [citation_from_result(result).model_dump() for result in results]
             yield _sse("sources", {"question": request.question, "sources": sources})
@@ -220,6 +259,328 @@ def query_stream(request: QueryRequest) -> StreamingResponse:
 
 def _sse(event: str, data: dict[str, object]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+@app.post(
+    "/support/handoffs",
+    response_model=HandoffSessionRecord,
+)
+def create_support_handoff(
+    request: HandoffCreateRequest,
+    session: Session = Depends(get_session),
+) -> HandoffSessionRecord:
+    handoff = SupportHandoff(
+        id=f"CS-{time.strftime('%Y%m%d')}-{uuid4().hex[:6].upper()}",
+        status="queued",
+        reason=request.question,
+        transcript_json=[
+            item.model_dump()
+            for item in request.transcript[-20:]
+        ],
+    )
+    session.add(handoff)
+    session.flush()
+    for item in request.transcript[-20:]:
+        session.add(
+            SupportHandoffMessage(
+                handoff_id=handoff.id,
+                sender=item.role,
+                body=item.text,
+            )
+        )
+    session.add(
+        SupportHandoffMessage(
+            handoff_id=handoff.id,
+            sender="system",
+            body="用户已发起人工客服转接请求。",
+        )
+    )
+    session.commit()
+    session.refresh(handoff)
+    return _handoff_record(handoff)
+
+
+@app.get(
+    "/support/handoffs/{handoff_id}",
+    response_model=HandoffSessionRecord,
+)
+def get_support_handoff(
+    handoff_id: str,
+    session: Session = Depends(get_session),
+) -> HandoffSessionRecord:
+    handoff = session.get(SupportHandoff, handoff_id)
+    if handoff is None:
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    _maybe_auto_connect_handoff(handoff, session)
+    return _handoff_record(handoff)
+
+
+@app.post(
+    "/support/handoffs/{handoff_id}/messages",
+    response_model=HandoffSessionRecord,
+)
+def send_customer_handoff_message(
+    handoff_id: str,
+    request: HandoffMessageCreate,
+    session: Session = Depends(get_session),
+) -> HandoffSessionRecord:
+    handoff = session.get(SupportHandoff, handoff_id)
+    if handoff is None:
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    if handoff.status == "closed":
+        raise HTTPException(status_code=409, detail="Handoff is closed")
+    session.add(
+        SupportHandoffMessage(
+            handoff_id=handoff.id,
+            sender="customer",
+            body=request.body.strip(),
+        )
+    )
+    settings = get_settings()
+    if (
+        handoff.status == "active"
+        and handoff.assigned_agent
+        == settings.human_handoff_auto_agent_name
+    ):
+        session.add(
+            SupportHandoffMessage(
+                handoff_id=handoff.id,
+                sender="agent",
+                body=_auto_agent_reply(request.body, session),
+            )
+        )
+    handoff.updated_at = datetime.utcnow()
+    session.commit()
+    session.refresh(handoff)
+    return _handoff_record(handoff)
+
+
+@app.get(
+    "/support/agent/queue",
+    response_model=list[HandoffSessionRecord],
+)
+def support_agent_queue(
+    session: Session = Depends(get_session),
+) -> list[HandoffSessionRecord]:
+    rows = (
+        session.query(SupportHandoff)
+        .filter(SupportHandoff.status != "closed")
+        .order_by(
+            SupportHandoff.status.desc(),
+            SupportHandoff.updated_at.desc(),
+        )
+        .all()
+    )
+    for row in rows:
+        _maybe_auto_connect_handoff(row, session, commit=False)
+    if rows:
+        session.commit()
+    return [_handoff_record(row) for row in rows]
+
+
+@app.post(
+    "/support/agent/handoffs/{handoff_id}/claim",
+    response_model=HandoffSessionRecord,
+)
+def claim_support_handoff(
+    handoff_id: str,
+    request: AgentClaimRequest,
+    session: Session = Depends(get_session),
+) -> HandoffSessionRecord:
+    handoff = session.get(SupportHandoff, handoff_id)
+    if handoff is None:
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    if handoff.status == "closed":
+        raise HTTPException(status_code=409, detail="Handoff is closed")
+    handoff.status = "active"
+    handoff.assigned_agent = request.agent_name.strip()
+    session.add(
+        SupportHandoffMessage(
+            handoff_id=handoff.id,
+            sender="system",
+            body=f"人工客服 {handoff.assigned_agent} 已接入。",
+        )
+    )
+    handoff.updated_at = datetime.utcnow()
+    session.commit()
+    session.refresh(handoff)
+    return _handoff_record(handoff)
+
+
+@app.post(
+    "/support/agent/handoffs/{handoff_id}/messages",
+    response_model=HandoffSessionRecord,
+)
+def send_agent_handoff_message(
+    handoff_id: str,
+    request: HandoffMessageCreate,
+    session: Session = Depends(get_session),
+) -> HandoffSessionRecord:
+    handoff = session.get(SupportHandoff, handoff_id)
+    if handoff is None:
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    if handoff.status != "active":
+        raise HTTPException(
+            status_code=409,
+            detail="Claim the handoff before replying",
+        )
+    session.add(
+        SupportHandoffMessage(
+            handoff_id=handoff.id,
+            sender="agent",
+            body=request.body.strip(),
+        )
+    )
+    handoff.updated_at = datetime.utcnow()
+    session.commit()
+    session.refresh(handoff)
+    return _handoff_record(handoff)
+
+
+@app.post(
+    "/support/agent/handoffs/{handoff_id}/close",
+    response_model=HandoffSessionRecord,
+)
+def close_support_handoff(
+    handoff_id: str,
+    session: Session = Depends(get_session),
+) -> HandoffSessionRecord:
+    handoff = session.get(SupportHandoff, handoff_id)
+    if handoff is None:
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    handoff.status = "closed"
+    handoff.updated_at = datetime.utcnow()
+    session.add(
+        SupportHandoffMessage(
+            handoff_id=handoff.id,
+            sender="system",
+            body="人工客服会话已结束。",
+        )
+    )
+    session.commit()
+    session.refresh(handoff)
+    return _handoff_record(handoff)
+
+
+def _handoff_record(handoff: SupportHandoff) -> HandoffSessionRecord:
+    settings = get_settings()
+    return HandoffSessionRecord(
+        id=handoff.id,
+        status=handoff.status,
+        reason=handoff.reason,
+        assigned_agent=handoff.assigned_agent,
+        auto_connect_after_seconds=(
+            settings.human_handoff_auto_connect_seconds
+        ),
+        created_at=handoff.created_at,
+        updated_at=handoff.updated_at,
+        messages=[
+            HandoffMessageRecord(
+                id=message.id,
+                sender=message.sender,
+                body=message.body,
+                created_at=message.created_at,
+            )
+            for message in handoff.messages
+        ],
+    )
+
+
+def _auto_agent_reply(
+    question: str,
+    session: Session,
+) -> str:
+    compact = re.sub(r"\s+", "", question)
+    if re.fullmatch(r"(?:你好|您好|在吗|有人吗)[!！。?？]*", compact):
+        return (
+            "您好，请问您遇到的是物流停滞、丢件、破损、"
+            "签收异常还是售后问题？"
+        )
+
+    evidence_texts: list[str] = []
+    seen_parents: set[str] = set()
+    chunks = (
+        session.query(ChunkRecord)
+        .filter(ChunkRecord.content_type == "text")
+        .order_by(ChunkRecord.ordinal)
+        .all()
+    )
+    for chunk in chunks:
+        metadata = chunk.metadata_json or {}
+        parent_key = str(
+            metadata.get("parent_id")
+            or chunk.id
+        )
+        if parent_key in seen_parents:
+            continue
+        seen_parents.add(parent_key)
+        text = str(
+            metadata.get("parent_text")
+            or chunk.raw_text
+            or chunk.text
+            or ""
+        )
+        if text.strip():
+            evidence_texts.append(text)
+
+    match = find_faq_answer(question, evidence_texts)
+    if match is not None:
+        return f"根据平台规则：{match.body}"
+
+    return (
+        "已收到您的补充信息。如果有订单号或物流单号可以提供；"
+        "没有订单号也可以继续，请说明是丢件、破损、停滞还是签收异常，"
+        "我会按通用物流规则协助处理。"
+    )
+
+
+def _maybe_auto_connect_handoff(
+    handoff: SupportHandoff,
+    session: Session,
+    commit: bool = True,
+) -> bool:
+    settings = get_settings()
+    if (
+        not settings.human_handoff_auto_connect_enabled
+        or handoff.status != "queued"
+    ):
+        return False
+
+    connect_at = handoff.created_at + timedelta(
+        seconds=max(settings.human_handoff_auto_connect_seconds, 1)
+    )
+    if datetime.utcnow() < connect_at:
+        return False
+
+    handoff.status = "active"
+    handoff.assigned_agent = settings.human_handoff_auto_agent_name
+    handoff.updated_at = datetime.utcnow()
+    session.add(
+        SupportHandoffMessage(
+            handoff_id=handoff.id,
+            sender="system",
+            body=(
+                f"{settings.human_handoff_auto_agent_name}"
+                " 已在等待时限内自动接入。"
+            ),
+        )
+    )
+    session.add(
+        SupportHandoffMessage(
+            handoff_id=handoff.id,
+            sender="agent",
+            body=(
+                "您好，值班客服已接入本次会话。"
+                "如果您有订单号或物流单号可以提供；"
+                "没有订单号也可以直接描述具体问题，"
+                "我会按通用物流规则协助处理。"
+            ),
+        )
+    )
+    if commit:
+        session.commit()
+        session.refresh(handoff)
+    return True
 
 
 @app.post("/ingest/upload", response_model=UploadJobStatus)

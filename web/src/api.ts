@@ -1,5 +1,7 @@
 import type {
   DocumentSummary,
+  HandoffSession,
+  HandoffTranscriptItem,
   QueryFilters,
   QueryResponse,
   SourceCitation,
@@ -7,7 +9,18 @@ import type {
   UploadJobStatus,
 } from "./types";
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8001").replace(/\/$/, "");
+const hostname = window.location.hostname;
+const isLocalHost =
+  hostname === "localhost" ||
+  hostname === "127.0.0.1" ||
+  hostname === "0.0.0.0" ||
+  /^10(?:\.\d{1,3}){3}$/.test(hostname) ||
+  /^192\.168(?:\.\d{1,3}){2}$/.test(hostname) ||
+  /^172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}$/.test(hostname);
+const defaultApiBase = isLocalHost
+  ? `${window.location.protocol}//${hostname}:8001`
+  : `${window.location.origin}/api`;
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? defaultApiBase).replace(/\/$/, "");
 
 export function assetUrl(path: string | null | undefined): string {
   if (!path) return "";
@@ -145,6 +158,69 @@ export async function uploadDocuments(
 
 export function getUploadJob(jobId: string): Promise<UploadJobStatus> {
   return request<UploadJobStatus>(`/ingest/jobs/${jobId}`);
+}
+
+export function createHumanHandoff(
+  question: string,
+  transcript: HandoffTranscriptItem[],
+): Promise<HandoffSession> {
+  return request<HandoffSession>("/support/handoffs", {
+    method: "POST",
+    body: JSON.stringify({ question, transcript }),
+  });
+}
+
+export function getHumanHandoff(handoffId: string): Promise<HandoffSession> {
+  return request<HandoffSession>(`/support/handoffs/${handoffId}`);
+}
+
+export function sendHumanHandoffMessage(
+  handoffId: string,
+  body: string,
+): Promise<HandoffSession> {
+  return request<HandoffSession>(`/support/handoffs/${handoffId}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ body }),
+  });
+}
+
+export function getAgentQueue(): Promise<HandoffSession[]> {
+  return request<HandoffSession[]>("/support/agent/queue");
+}
+
+export function claimAgentHandoff(
+  handoffId: string,
+  agentName: string,
+): Promise<HandoffSession> {
+  return request<HandoffSession>(
+    `/support/agent/handoffs/${handoffId}/claim`,
+    {
+      method: "POST",
+      body: JSON.stringify({ agent_name: agentName }),
+    },
+  );
+}
+
+export function sendAgentHandoffMessage(
+  handoffId: string,
+  body: string,
+): Promise<HandoffSession> {
+  return request<HandoffSession>(
+    `/support/agent/handoffs/${handoffId}/messages`,
+    {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    },
+  );
+}
+
+export function closeAgentHandoff(
+  handoffId: string,
+): Promise<HandoffSession> {
+  return request<HandoffSession>(
+    `/support/agent/handoffs/${handoffId}/close`,
+    { method: "POST" },
+  );
 }
 
 function relativePathFor(file: File): string {

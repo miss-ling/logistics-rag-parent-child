@@ -18,6 +18,9 @@ a React interface.
 - RAGAS and Recall@5 evaluation scripts.
 - SQLite, PostgreSQL, and MySQL support through SQLAlchemy.
 - Milvus and Milvus Lite vector storage.
+- Human-agent handoff queue with a separate agent console.
+- Ten-second automatic fallback to an on-duty agent.
+- Same-origin public proxy configuration for Cloudflare Tunnel.
 
 ## Architecture
 
@@ -75,7 +78,13 @@ src/boeing_rag/
 
 web/
   src/               React application
+  agent.html         Human-agent console
   vite.config.ts     Vite configuration
+
+deploy/
+  public_proxy.py    Public same-origin proxy with agent endpoints blocked
+  Caddyfile          Alternative reverse-proxy deployment
+  docker-compose.public.yml
 
 evals/
   data/              evaluation datasets
@@ -139,9 +148,45 @@ Open:
 http://127.0.0.1:5174/
 ```
 
+Human-agent console:
+
+```text
+http://127.0.0.1:5174/agent.html
+```
+
+When a customer explicitly asks for a human agent or no supported FAQ rule is
+found, the customer chat creates a queued handoff request. An agent can open the
+console, claim the session, exchange messages, and close the conversation.
+
 PyCharm's built-in `63342` static server cannot compile TSX. After running
 `npm run build`, opening `web/index.html` through PyCharm redirects to the built
 application under `web/dist`.
+
+## Public Access
+
+GitHub Pages cannot host this application by itself because the RAG backend
+requires a running FastAPI service, model access, and a vector store.
+
+For a temporary public demo, run the frontend, backend, public proxy, and a
+Cloudflare Tunnel:
+
+```bash
+python deploy/public_proxy.py
+
+cloudflared tunnel \
+  --url http://127.0.0.1:8088 \
+  --no-autoupdate
+```
+
+The generated `https://*.trycloudflare.com` URL serves both the web application
+and `/api`. The proxy blocks `/agent.html` and `/api/support/agent/*` from the
+public tunnel.
+
+For permanent deployment, use a named Cloudflare Tunnel, reverse proxy, or cloud
+platform with a stable domain. Add authentication before exposing the agent
+console.
+
+The current temporary public URL is recorded in `PUBLIC_LINK.md`.
 
 ## Ingestion
 
