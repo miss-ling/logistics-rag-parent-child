@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="LogiRAG 物流智能客服与知识库问答系统"
+    />
+    <title>LogiRAG · 物流知识库问答</title>
+    <script>
+      // PyCharm's built-in 63342 server cannot compile TSX. Open the
+      // production build instead; Vite dev mode on 5174 is unaffected.
+      if (
+        window.location.port === "63342" &&
+        window.location.pathname.endsWith("/web/index.html")
+      ) {
+        window.location.replace(
+          new URL("./dist/index.html", window.location.href).href,
+        );
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
