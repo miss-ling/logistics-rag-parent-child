@@ -198,6 +198,11 @@ def tables(session: Session = Depends(get_session)) -> list[TableAudit]:
                 html_path=meta.get("table_html_path"),
                 json_path=meta.get("table_json_path"),
                 markdown_preview=chunk.text[:2500],
+                extraction_method=str(
+                    meta.get("table_extraction_method")
+                    or "unknown"
+                ),
+                bbox=meta.get("table_bbox"),
             )
         )
     return audits

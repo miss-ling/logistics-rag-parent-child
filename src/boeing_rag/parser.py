@@ -46,6 +46,8 @@ class TablePayload:
     csv_path: str | None
     html_path: str | None
     json_path: str | None
+    extraction_method: str = "pymupdf"
+    bbox: list[float] | None = None
 
 
 @dataclass(frozen=True)
@@ -96,7 +98,7 @@ class MarkItDownPdfParser:
         if report_year is None:
             report_year = infer_report_year_from_text("\n".join(page.text for page in pages[:3]))
         title = self._title_from_markdown(pdf_path, full_markdown)
-        tables = self._extract_tables(pages, artifact_dir)
+        tables = self._extract_tables(pdf_path, pages, artifact_dir)
 
         json_path.write_text(
             json.dumps(
@@ -245,40 +247,192 @@ class MarkItDownPdfParser:
         visible_chars = len(re.sub(r"\s+", "", text or ""))
         return visible_chars < self.settings.min_page_text_chars_for_ocr or bool(page.get_images(full=True))
 
-    def _extract_tables(self, pages: list[PagePayload], artifact_dir: Path) -> list[TablePayload]:
+    def _extract_tables(
+        self,
+        pdf_path: Path,
+        pages: list[PagePayload],
+        artifact_dir: Path,
+    ) -> list[TablePayload]:
         tables: list[TablePayload] = []
         table_dir = artifact_dir / "tables"
         table_dir.mkdir(parents=True, exist_ok=True)
-        for page in pages:
-            for df in self._tables_from_markdown(page.text):
-                df = _dedupe_columns(df)
-                markdown = clean_text(df.to_markdown(index=False))
-                if not markdown:
-                    continue
-                ordinal = len(tables) + 1
-                csv_path = table_dir / f"table-{ordinal:04d}.csv"
-                html_path = table_dir / f"table-{ordinal:04d}.html"
-                json_path = table_dir / f"table-{ordinal:04d}.json"
-                df.to_csv(csv_path, index=False)
-                html_path.write_text(df.to_html(index=False), encoding="utf-8")
-                json_path.write_text(df.to_json(orient="records", force_ascii=False, indent=2), encoding="utf-8")
-                quality = assess_table_quality(df, None)
-                tables.append(
-                    TablePayload(
-                        ordinal=ordinal,
-                        markdown=markdown,
-                        page_number=page.page_number,
-                        rows=quality.rows,
-                        cols=quality.cols,
-                        quality_score=quality.score,
-                        quality_status=quality.status,
-                        quality_issues=quality.issues,
-                        csv_path=str(csv_path),
-                        html_path=str(html_path),
-                        json_path=str(json_path),
+        with fitz.open(pdf_path) as pdf:
+            page_tables: list[
+                tuple[int, pd.DataFrame, str, list[float] | None]
+            ] = []
+            for page_payload in pages:
+                candidates: list[
+                    tuple[pd.DataFrame, str, list[float] | None]
+                ] = []
+                if 0 < page_payload.page_number <= len(pdf):
+                    candidates = self._tables_from_pymupdf(
+                        pdf[page_payload.page_number - 1]
                     )
+                if not candidates:
+                    candidates = [
+                        (df, "markdown_fallback", None)
+                        for df in self._tables_from_markdown(
+                            page_payload.text
+                        )
+                    ]
+                page_tables.extend(
+                    (
+                        page_payload.page_number,
+                        df,
+                        extraction_method,
+                        bbox,
+                    )
+                    for df, extraction_method, bbox in candidates
                 )
+
+        for page_number, df, extraction_method, bbox in page_tables:
+            df = _dedupe_columns(df)
+            df = self._clean_table_dataframe(df)
+            if df.empty:
+                continue
+            markdown = _dataframe_to_markdown(df)
+            if not markdown:
+                continue
+            ordinal = len(tables) + 1
+            csv_path = table_dir / f"table-{ordinal:04d}.csv"
+            html_path = table_dir / f"table-{ordinal:04d}.html"
+            json_path = table_dir / f"table-{ordinal:04d}.json"
+            df.to_csv(csv_path, index=False)
+            html_path.write_text(df.to_html(index=False), encoding="utf-8")
+            json_path.write_text(
+                df.to_json(
+                    orient="records",
+                    force_ascii=False,
+                    indent=2,
+                )
+            )
+            quality = assess_table_quality(df, None)
+            tables.append(
+                TablePayload(
+                    ordinal=ordinal,
+                    markdown=markdown,
+                    page_number=page_number,
+                    rows=quality.rows,
+                    cols=quality.cols,
+                    quality_score=quality.score,
+                    quality_status=quality.status,
+                    quality_issues=quality.issues,
+                    csv_path=str(csv_path),
+                    html_path=str(html_path),
+                    json_path=str(json_path),
+                    extraction_method=extraction_method,
+                    bbox=bbox,
+                )
+            )
         return tables
+
+    def _tables_from_pymupdf(
+        self,
+        page: fitz.Page,
+    ) -> list[tuple[pd.DataFrame, str, list[float] | None]]:
+        if not hasattr(page, "find_tables"):
+            return []
+        try:
+            finder = page.find_tables()
+        except Exception:
+            return []
+
+        output: list[
+            tuple[pd.DataFrame, str, list[float] | None]
+        ] = []
+        for table in finder.tables:
+            try:
+                rows = table.extract()
+            except Exception:
+                continue
+            df = self._dataframe_from_table_rows(rows)
+            if df is None or df.empty:
+                continue
+            bbox = (
+                [round(float(value), 3) for value in table.bbox]
+                if table.bbox
+                else None
+            )
+            output.append((df, "pymupdf", bbox))
+        return output
+
+    @staticmethod
+    def _dataframe_from_table_rows(
+        rows: list[list[Any]] | tuple[tuple[Any, ...], ...] | None,
+    ) -> pd.DataFrame | None:
+        if not rows:
+            return None
+        normalized: list[list[str]] = []
+        for row in rows:
+            values = [
+                clean_text(str(cell)) if cell is not None else ""
+                for cell in row
+            ]
+            if any(value for value in values):
+                normalized.append(values)
+        if not normalized:
+            return None
+
+        width = max(len(row) for row in normalized)
+        normalized = [
+            row + [""] * (width - len(row))
+            for row in normalized
+        ]
+        keep_columns = [
+            index
+            for index in range(width)
+            if any(row[index] for row in normalized)
+        ]
+        normalized = [
+            [row[index] for index in keep_columns]
+            for row in normalized
+        ]
+        if not normalized or not normalized[0]:
+            return None
+
+        header = normalized[0]
+        header_is_unique = (
+            all(header)
+            and len(set(header)) == len(header)
+        )
+        if header_is_unique and len(normalized) > 1:
+            return pd.DataFrame(
+                normalized[1:],
+                columns=header,
+            )
+
+        columns = [
+            f"Column {index}"
+            for index in range(1, len(normalized[0]) + 1)
+        ]
+        return pd.DataFrame(normalized, columns=columns)
+
+    @staticmethod
+    def _clean_table_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+        cleaned = df.copy()
+        cleaned = cleaned.dropna(how="all")
+        cleaned = cleaned.dropna(axis=1, how="all")
+        cleaned = cleaned.map(
+            lambda value: clean_text(str(value))
+            if value is not None
+            else ""
+        )
+        cleaned = cleaned.loc[
+            cleaned.apply(
+                lambda row: any(str(value).strip() for value in row),
+                axis=1,
+            )
+        ]
+        cleaned = cleaned.loc[
+            :,
+            cleaned.apply(
+                lambda column: any(
+                    str(value).strip() for value in column
+                ),
+                axis=0,
+            ),
+        ]
+        return cleaned.reset_index(drop=True)
 
     def _tables_from_markdown(self, text: str) -> list[pd.DataFrame]:
         tables: list[pd.DataFrame] = []
@@ -393,3 +547,23 @@ def _dedupe_columns(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df.columns = columns
     return df
+
+
+def _dataframe_to_markdown(df: pd.DataFrame) -> str:
+    if df.empty:
+        return ""
+    headers = [
+        str(column).replace("|", "\\|").strip() or "Column"
+        for column in df.columns
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for row in df.itertuples(index=False, name=None):
+        values = [
+            clean_text(str(value)).replace("|", "\\|")
+            for value in row
+        ]
+        lines.append("| " + " | ".join(values) + " |")
+    return "\n".join(lines)

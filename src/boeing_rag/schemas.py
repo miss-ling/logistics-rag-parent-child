@@ -92,6 +92,8 @@ class TableAudit(BaseModel):
     html_path: str | None
     json_path: str | None
     markdown_preview: str
+    extraction_method: str = "pymupdf"
+    bbox: list[float] | None = None
 
 
 class UploadJobFile(BaseModel):

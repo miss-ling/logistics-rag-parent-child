@@ -63,6 +63,8 @@ export type TableAudit = {
   html_path: string | null;
   json_path: string | null;
   markdown_preview: string;
+  extraction_method?: string;
+  bbox?: number[] | null;
 };
 
 export type UploadJobFile = {

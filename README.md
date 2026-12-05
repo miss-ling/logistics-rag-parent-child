@@ -12,6 +12,7 @@ a React interface.
 - Reciprocal Rank Fusion (RRF) for combining ranked retrieval branches.
 - Query rewriting and Chinese lexical reranking.
 - PDF text extraction with a PyMuPDF fallback for MarkItDown failures.
+- PyMuPDF table-region extraction with Pandas cleaning and quality checks.
 - Optional table and visual-page extraction metadata.
 - Streaming answers through Server-Sent Events.
 - Source citations with PDF page previews.

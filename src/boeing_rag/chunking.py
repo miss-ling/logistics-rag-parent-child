@@ -106,7 +106,7 @@ class ChunkBuilder:
                     page_end=page,
                     section_path=[],
                     citation_label=f"{parsed.file_name}{page_label}, table {table.ordinal}",
-                    extraction_method="docling_table",
+                    extraction_method=table.extraction_method,
                     token_estimate=estimate_tokens(text),
                     metadata={
                         "table_ordinal": table.ordinal,
@@ -115,6 +115,8 @@ class ChunkBuilder:
                         "table_quality_score": table.quality_score,
                         "table_quality_status": table.quality_status,
                         "table_quality_issues": table.quality_issues,
+                        "table_extraction_method": table.extraction_method,
+                        "table_bbox": table.bbox,
                         "table_csv_path": table.csv_path,
                         "table_html_path": table.html_path,
                         "table_json_path": table.json_path,
